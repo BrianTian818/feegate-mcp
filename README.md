@@ -52,6 +52,37 @@ claude mcp add --transport http feegate-marketplace https://feegate.org/mcp
 
 No account, no API key, no minimum — one HTTP round trip, one micropayment.
 
+## Failure, settlement and reproducibility
+
+These rules are enforced in `server.py` and covered by `tests/test_payment_outcomes.py`
+and `tests/replay_cases.py` (stand-in facilitator, no network, no funds):
+
+- **An empty answer is never charged.** `product_detail` for an unknown product and
+  `platform_stats` without its data file return `CallToolResult(isError=True)`. The
+  x402 MCP wrapper only skips settlement for that type — a plain dict with
+  `"isError": True` is turned into text and charged.
+- **A lost settlement answer never produces a second payment.** When `/settle` breaks
+  off, times out or stays pending, `RetryFacilitator` does not treat it as a "no".
+  `chain_recheck.py` looks for `AuthorizationUsed(payer, nonce)` and the USDC
+  contract's next `Transfer` log in that transaction, from the payer to `payTo`, of
+  at least the quoted amount. Found → a success naming that transaction, so the
+  wrapper delivers once. Not found → the outcome stays open until the chain has a
+  block past the authorization's expiry; the buyer is told to wait and re-send the
+  **same** payment, and no new offer is issued. Open payments are recorded by
+  payer + nonce, so a repeat that `/verify` refuses is also checked against the chain.
+- **A settlement success with no transaction raises an alarm** instead of quietly
+  writing a `payments.jsonl` row with `tx: null`, and the ledger is idempotent by tx.
+- `requirements.txt` pins `x402`, `mcp` and `uvicorn` to what the live service runs,
+  so a conformance result can be reproduced against the same versions.
+
+Replay the addendum's cases:
+
+```bash
+pip install -r requirements.txt
+python -m unittest tests.test_payment_outcomes -v
+python tests/replay_cases.py
+```
+
 ## Links
 
 - Website: <https://feegate.org>

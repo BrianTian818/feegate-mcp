@@ -1,0 +1,6 @@
+# Pinned to what the live Feegate MCP service runs (Python 3.12).
+# A conformance result says which versions the checks ran against; without a pin
+# a reader cannot reproduce it.
+x402==2.25.0
+mcp==1.30.0
+uvicorn==0.54.0
