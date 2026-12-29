@@ -38,8 +38,10 @@ class _ReqCtx:
 
 
 class _Ctx:
-    def __init__(self, payload):
+    def __init__(self, payload, headers=None):
         self.request_context = _ReqCtx({MCP_PAYMENT_META_KEY: payload})
+        if headers is not None:
+            self.request_context.request = type("R", (), {"headers": headers})()
 
 
 class StandIn:
@@ -92,6 +94,35 @@ def payload_for(tool, nonce=NONCE, sig=GOOD_SIG):
     return {"x402_version": 2,
             "payload": {"signature": sig, "authorization": auth},
             "accepted": req}
+
+
+PID = "buyer-identifier-0001"
+
+
+def with_identifier(p, place, pid=PID):
+    """20a-20d: the four places a buyer may put the off-chain identifier."""
+    q = json.loads(json.dumps(p))
+    ext = {"payment-identifier": {"info": {"id": pid, "required": True}}}
+    if place == "inner":
+        q["payload"]["payment_id"] = pid
+    elif place == "top":
+        q["payment_id"] = pid
+    elif place == "extensions":
+        q["extensions"] = ext
+    elif place == "extensions-inner":
+        q["payload"]["extensions"] = ext
+    return q
+
+
+def buyer_ctx(p, place):
+    return _Ctx(with_identifier(p, place),
+                {"x-payment-id": PID} if place == "header" else None)
+
+
+def _ledger_lines():
+    if not os.path.exists(S.LEDGER_PATH):
+        return []
+    return [json.loads(x) for x in open(S.LEDGER_PATH, encoding="utf-8") if x.strip()]
 
 
 def text_of(r):
@@ -333,10 +364,91 @@ def main():
     record(19, "refused (fresh bad signature)" if refused else t19[:60], st.settled,
            "isError=%s" % getattr(r, "isError", None))
 
+    # 20a-20d (Finding 4): the identifier in each of the four places.
+    # Buyer pays with the identifier, the /settle answer is lost and the chain
+    # does not show it yet; then a stranger re-sends the same payment without
+    # the identifier; then the buyer comes back with it.
+    id_failures = []
+    for case, place in (("20a", "inner"), ("20b", "top"),
+                        ("20c", "header"), ("20d", "extensions")):
+        n = "0x" + ("%02x" % (0x20 + int(case[-1], 36) - 10)) * 32
+        base = payload_for("product_detail", n)
+        st = StandIn("lost")
+        S.facilitator._inner = st
+        with mock.patch.object(S.chain_recheck, "find_settled_transfer",
+                                return_value={"ok": False, "expired": False,
+                                              "reason": "rpc_unavailable"}):
+            asyncio.run(S.product_detail(product_id="gpu-market", ctx=buyer_ctx(base, place)))
+        with mock.patch.object(S.chain_recheck, "find_settled_transfer",
+                               return_value={"ok": True, "tx": TX, "amount": 2000}):
+            r_stranger = asyncio.run(S.product_detail(product_id="gpu-market",
+                                                       ctx=_Ctx(base)))
+        t_s = text_of(r_stranger)
+        stranger_ok = ("payment_binding_mismatch" in t_s and not has_offer(t_s)
+                        and "GPU Market" not in t_s)
+        with mock.patch.object(S.chain_recheck, "find_settled_transfer",
+                               return_value={"ok": True, "tx": TX, "amount": 2000}):
+            r_buyer = asyncio.run(S.product_detail(product_id="gpu-market",
+                                                    ctx=buyer_ctx(base, place)))
+        t_b = text_of(r_buyer)
+        buyer_ok = "GPU Market" in t_b and not getattr(r_buyer, "isError", True)
+        ok = stranger_ok and buyer_ok
+        if not ok:
+            id_failures.append((case, place))
+        record(case, "stranger refused, buyer served" if ok else text_of(r_stranger)[:44],
+               st.settled, "place=%s stranger_refused=%s buyer_served=%s" %
+               (place, stranger_ok, buyer_ok))
+
+    # 23. Connection breaks while the answer is on its way: the same payment
+    # with the same identifier gets the SAVED answer again, without a charge.
+    n23 = "0x" + "30" * 32
+    base23 = payload_for("product_detail", n23)
+    st = StandIn("ok")
+    S.facilitator._inner = st
+    asyncio.run(S.product_detail(product_id="gpu-market",
+                                  ctx=buyer_ctx(base23, "extensions")))
+    r_replay = asyncio.run(S.product_detail(product_id="gpu-market",
+                                            ctx=buyer_ctx(base23, "extensions")))
+    r_noid = asyncio.run(S.product_detail(product_id="gpu-market", ctx=_Ctx(base23)))
+    replay_ok = ("GPU Market" in text_of(r_replay) and st.settled == 1)
+    noid_ok = "payment_already_delivered" in text_of(r_noid)
+    record(23, "saved answer replayed, no charge" if replay_ok and noid_ok else text_of(r_replay)[:44],
+           st.settled - 1, "replayed=%s no_identifier_refused=%s" % (replay_ok, noid_ok))
+    if not (replay_ok and noid_ok):
+        id_failures.append(("23", "replay"))
+
+    # 24 (Note 2): a chain confirmation that happens on a later request must
+    # still write exactly one payments.jsonl row.
+    n24 = "0x" + "31" * 32
+    tx24 = "0x" + "ef" * 32
+    p24 = payload_for("product_detail", n24)
+    t24 = S._CURRENT_TOOL.set('product_detail')
+    S._mark_resolved(S._payment_key(p24), S._payment_fields(p24), tx24)
+    S._CURRENT_TOOL.reset(t24)
+    before = len([r for r in _ledger_lines() if r.get("tx") == tx24])
+    st = StandIn("ok")
+    S.facilitator._inner = st
+    r24 = asyncio.run(S.product_detail(product_id="gpu-market", ctx=_Ctx(p24)))
+    after = len([r for r in _ledger_lines() if r.get("tx") == tx24])
+    note2_ok = after == before + 1
+    record(24, "one ledger row for the late confirmation" if note2_ok else "ledger row missing",
+           0, "rows_for_tx %d -> %d | %s" % (before, after, text_of(r24)[:80]))
+    if not note2_ok:
+        id_failures.append(("24", "ledger"))
+
+    # 25 (Note 3): an old record must never tell a possibly-paid buyer to
+    # "start a fresh payment".
+    hint = text_of(S._binding_mismatch_result({"payer": PAYER, "nonce": NONCE}))
+    note3_ok = ("start a fresh payment" not in hint and "feegate@163.com" in hint)
+    record(25, "wait and contact us" if note3_ok else hint[:44], 0,
+           "no_fresh_payment=%s" % note3_ok)
+    if not note3_ok:
+        id_failures.append(("25", "hint"))
+
     print("CASE | WHAT THE BUYER GOT                          | CHARGED | NOTE")
     print("-----+----------------------------------------------+---------+---------------------------")
     for c, w, n, note in rows:
-        print("%4d | %-44s | %7d | %s" % (c, w[:44], n, note))
+        print("%4s | %-44s | %7d | %s" % (c, w[:44], n, note))
     never_charge = (3, 4, 5, 7, 8, 12, 13, 17, 18, 19)
     bad = [(c, w, n, note) for c, w, n, note in rows if c in never_charge and n != 0]
     # 内容不得免费外泄：7/17/18 必须被拒绝，且 7 必须给出交易号
@@ -346,10 +458,12 @@ def main():
     print("\nSECOND_PAYMENT_OR_EMPTY_ANSWER_CHARGES", bad)
     print("FREE_CONTENT_LEAKS", leaked)
     print("DELIVERED_TX_NOT_NAMED", no_tx)
-    print("RESULT", "PASS" if not (bad or leaked or no_tx) else "FAIL")
+    print("IDENTIFIER_OR_REPLAY_FAILURES", id_failures)
+    ok = not (bad or leaked or no_tx or id_failures)
+    print("RESULT", "PASS" if ok else "FAIL")
     S.CATALOG_JSON = old_cat
     tmp.cleanup()
-    return 0 if not (bad or leaked or no_tx) else 1
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":
