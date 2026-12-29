@@ -55,8 +55,9 @@ No account, no API key, no minimum — one HTTP round trip, one micropayment.
 ## Failure, settlement and reproducibility
 
 These rules are enforced in `server.py` / `chain_recheck.py` and covered by
-`tests/test_payment_outcomes.py`, `tests/test_chain_recheck.py` and
-`tests/replay_cases.py` (stand-in facilitator and stand-in RPC, no network, no funds):
+`tests/test_payment_outcomes.py`, `tests/test_chain_recheck.py`,
+`tests/test_identifier_replay.py` and `tests/replay_cases.py`
+(stand-in facilitator and stand-in RPC, no network, no funds):
 
 - **An empty answer is never charged.** `product_detail` for an unknown product and
   `platform_stats` without its data file return `CallToolResult(isError=True)`. The
@@ -75,12 +76,30 @@ These rules are enforced in `server.py` / `chain_recheck.py` and covered by
   `payer` and `nonce` are public in the `AuthorizationUsed` event, so they are only
   an index, never a credential. The record stores the signature, authorization
   value, amount, `payTo`, network and tool of the first request; a replay is
-  accepted only if all of them match. After the data has been delivered the record
-  is marked `delivered`: further replays are refused, name the transaction, and get
-  **no new payment offer**. `X-Payment-Id` (or `payment_id` in the payload) is an
-  optional buyer-chosen identifier that never goes on-chain; when supplied with the
-  first request it becomes part of the binding and closes the remaining window in
-  which a stranger could rebuild the payment from the now-public signature.
+  accepted only if all of them match.
+- **The off-chain payment identifier is read from every place a client may put it.**
+  Once a settlement has happened the signature is public on-chain, so a stranger
+  can rebuild the whole payment before the buyer comes back. The buyer's identifier
+  closes that window. `_payment_identifier` reads the protocol's own
+  `extensions["payment-identifier"].info.id` (at the top level, inside the inner
+  payload or in `accepted`), the `X-Payment-Id` HTTP header, and `payment_id` /
+  `paymentId` fields, and stores it with the first request. Old records with no
+  binding are refused, fail closed.
+- **The first answer is saved and replayed to the same buyer, without a charge.**
+  "Deliver once" alone has a cost: if the connection breaks while the answer is on
+  its way, the buyer has paid and would be refused forever. So when an identifier
+  was supplied, the delivered `CallToolResult` is stored with the record (up to
+  256 KB). The same payment with the **same identifier** gets that saved answer
+  again, with no settlement and no new offer. With **no identifier or another one**,
+  the replay is refused, names the transaction, and gets no new offer. Buyers that
+  send no identifier still get the other bindings and deliver-once, but not the
+  replay.
+- **A late chain confirmation is still booked.** `settle()` returning a saved
+  `resolved_tx` also writes the `payments.jsonl` row (idempotent by tx), so income
+  is not lost when the chain confirms only on a later request.
+- **A refusal never asks a possibly-paid buyer to pay again.** A legacy record with
+  nothing to compare is refused safely, and the hint says to wait and contact
+  `feegate@163.com`, not to start a fresh payment.
 - **Nonce handling and multi-payment receipts.** `_pad_bytes32` left-pads the
   bytes32 nonce without stripping trailing zeros (one nonce in sixteen ends in 0).
   A receipt may hold several payments: only the `AuthorizationUsed` whose payer
@@ -91,11 +110,12 @@ These rules are enforced in `server.py` / `chain_recheck.py` and covered by
 - `requirements.txt` pins `x402`, `mcp` and `uvicorn` to what the live service runs,
   so a conformance result can be reproduced against the same versions.
 
-Replay the 19 conformance cases and run the unit tests:
+Replay the 19 conformance cases plus the 20a-20d / replay / ledger / hint cases,
+and run the unit tests (44 in total):
 
 ```bash
 pip install -r requirements.txt
-python -m unittest tests.test_payment_outcomes tests.test_chain_recheck -v
+python -m unittest tests.test_payment_outcomes tests.test_chain_recheck tests.test_identifier_replay -v
 python tests/replay_cases.py
 ```
 

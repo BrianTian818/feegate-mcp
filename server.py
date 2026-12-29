@@ -7,8 +7,12 @@ Feegate 自己的 x402 接入（2026-10-28）：平台既是协议的运营方�
 - 交付失败不收费：查不到数据时返回 CallToolResult(isError=True)，x402 wrapper 不会结算。
 - 结算结果不确定不重收：/settle 的应答丢失时按链上事实判定（chain_recheck.py），
   未定期间只让买家等待并重发同一笔支付，绝不给新的支付 offer。
-- 链上确认过的支付绑定首次请求的签名/金额/地址/网络/工具（以及可选的
-  不上链 payment_id），且只交付一次；之后重发一律拒绝并给出交易号，不给新 offer。
+- 链上确认过的支付绑定首次请求的签名/金额/地址/网络/工具（以及不上链的
+  payment identifier），且只交付一次。identifier 从协议自己的
+  extensions["payment-identifier"].info.id 读取，也兼容 X-Payment-Id 头与
+  payment_id 字段；首次请求时连同交付结果一起保存。
+  同一支付带相同 identifier 回来时原样回放保存的结果、不收费（连接中断的买家
+  仍能拿到已付款的数据）；没有 identifier、或 identifier 不同，则拒绝并给出交易号。
   payer 与 nonce 在链上公开，单凭它们不能作为领取付费内容的凭证。
 
 链：Base 主网（eip155:8453），USDC（Circle 官方 0x8335…2913），exact scheme，x402 v2。
@@ -124,7 +128,7 @@ class PaymentAlreadyDelivered(Exception):
 
 
 def _payload_from_call(args, kwargs):
-    """从付费工具的调用参数里取出 x402 支付头（Context 可能是位置参数或 ctx 关键字）。"""
+    """返回 (x402 支付头, X-Payment-Id 头)。Context 可能是位置参数或 ctx 关键字。"""
     ctx = kwargs.get("ctx")
     if ctx is None:
         for a in args:
@@ -132,12 +136,21 @@ def _payload_from_call(args, kwargs):
                 ctx = a
                 break
     if ctx is None:
-        return None
+        return None, ""
     meta = getattr(getattr(ctx, "request_context", None), "meta", None)
     if isinstance(meta, dict):
-        return meta.get(MCP_PAYMENT_META_KEY)
-    extra = getattr(meta, "model_extra", None)
-    return extra.get(MCP_PAYMENT_META_KEY) if isinstance(extra, dict) else None
+        payload = meta.get(MCP_PAYMENT_META_KEY)
+    else:
+        extra = getattr(meta, "model_extra", None)
+        payload = extra.get(MCP_PAYMENT_META_KEY) if isinstance(extra, dict) else None
+    pid = ""
+    try:
+        headers = getattr(getattr(ctx, "request_context", None).request, "headers", None)
+        if headers:
+            pid = headers.get("x-payment-id") or headers.get("X-Payment-Id") or ""
+    except Exception:  # noqa: BLE001
+        pid = ""
+    return payload, str(pid or "")
 
 
 # 当前调用上下文：工具名 / 支付标识 / 台账 key（asyncio task 级隔离）
@@ -162,6 +175,64 @@ def _dig(obj, *keys):
         else:
             cur = getattr(cur, k, None)
     return cur
+
+
+def _extension_identifier(obj, depth: int = 0) -> str:
+    """在 x402 v2 协议字段 extensions["payment-identifier"].info.id 里找买家标识。
+
+    扩展可能在 payment 顶层、inner payload、accepted 或更深的容器里；服务端声明的
+    扩展只有 required、没有 id，取不到就跳过。递归有深度上限，避免异常输入打爆栈。
+    """
+    if depth > 6:
+        return ""
+    if isinstance(obj, dict):
+        exts = obj.get("extensions")
+        if isinstance(exts, dict):
+            ext = exts.get("payment-identifier") or exts.get("payment_identifier")
+            info = ext.get("info") if isinstance(ext, dict) else None
+            val = info.get("id") if isinstance(info, dict) else None
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for k, v in obj.items():
+            if k != "extensions" and isinstance(v, (dict, list)):
+                got = _extension_identifier(v, depth + 1)
+                if got:
+                    return got
+    elif isinstance(obj, list):
+        for v in obj:
+            got = _extension_identifier(v, depth + 1)
+            if got:
+                return got
+    else:
+        # x402 会把 dict 转成 pydantic 模型再交给 facilitator；两种形态都要读到。
+        dump = getattr(obj, "model_dump", None)
+        if callable(dump):
+            try:
+                got = _extension_identifier(dump(), depth + 1)
+                if got:
+                    return got
+            except Exception:  # noqa: BLE001
+                pass
+        exts = getattr(obj, "extensions", None)
+        if isinstance(exts, dict):
+            got = _extension_identifier({"extensions": exts}, depth + 1)
+            if got:
+                return got
+    return ""
+
+
+def _payment_identifier(payload, header_pid: str = "") -> str:
+    """买家标识：协议扩展优先，其次 payment_id / paymentId 字段，最后 HTTP 头。
+
+    这是唯一永不上链的凭证：签名结算后会上链公开，陌生人可据此重建整笔支付，
+    只有随第一次请求送来的标识能证明「是谁先付的」。四处来源必须统一读到，
+    否则记录里存的是空标识，比对会被跳过（Optitransfer Finding 4）。
+    """
+    return str(_extension_identifier(payload)
+               or _dig(payload, "payment_id") or _dig(payload, "paymentId")
+               or _dig(payload, "payload", "payment_id")
+               or _dig(payload, "payload", "paymentId")
+               or header_pid or _CURRENT_PAYMENT_ID.get() or "").strip()
 
 
 def not_delivered(text: str) -> CallToolResult:
@@ -197,9 +268,7 @@ def _payment_fields(payload) -> dict:
         vb = 0
     signature = (_dig(payload, "payload", "signature") or _dig(payload, "signature") or "")
     auth_value = auth.get("value") or auth.get("value_") or ""
-    payment_id = (_dig(payload, "payment_id") or _dig(payload, "paymentId")
-                  or _dig(payload, "payload", "payment_id")
-                  or _CURRENT_PAYMENT_ID.get() or "")
+    payment_id = _payment_identifier(payload)
     return {
         "payer": str(payer).lower(),
         "nonce": nonce,
@@ -336,13 +405,49 @@ def _mark_resolved(key: str, f: dict, tx: str) -> None:
     if old.get("delivered"):
         row["state"] = "delivered"
         row["delivered"] = True
+        if old.get("answer") is not None:
+            row["answer"] = old["answer"]
+        if old.get("delivered_ts"):
+            row["delivered_ts"] = old["delivered_ts"]
     d[key] = row
     _open_write(d)
     print("[x402] payment resolved on chain key=%s tx=%s" % (key, tx))
 
 
-def _mark_delivered(key: str, f: dict | None = None) -> None:
-    """数据已交付：把该支付标成 delivered，之后任何重放都拒绝、不给新 offer。"""
+ANSWER_MAX_BYTES = 256 * 1024
+
+
+def _serialize_answer(result) -> dict | None:
+    """把首次交付的 CallToolResult 存成可原样回放的 dict；过大或异常则不存。"""
+    try:
+        content = [{"type": getattr(c, "type", "text") or "text",
+                    "text": getattr(c, "text", "") or ""}
+                   for c in (getattr(result, "content", None) or [])]
+        a = {"content": content, "isError": bool(getattr(result, "isError", False) or False)}
+        sc = getattr(result, "structuredContent", None)
+        if isinstance(sc, dict):
+            a["structuredContent"] = sc
+        if len(json.dumps(a, ensure_ascii=False).encode("utf-8")) > ANSWER_MAX_BYTES:
+            return None
+        return a
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _restore_answer(a: dict) -> CallToolResult | None:
+    try:
+        content = [TextContent(type=c.get("type") or "text", text=c.get("text") or "")
+                  for c in (a.get("content") or [])]
+        kw = {"content": content, "isError": bool(a.get("isError") or False)}
+        if isinstance(a.get("structuredContent"), dict):
+            kw["structuredContent"] = a["structuredContent"]
+        return CallToolResult(**kw)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mark_delivered(key: str, f: dict | None = None, answer: dict | None = None) -> None:
+    """数据已交付：标记一次性并保存答案。带相同 identifier 回来时原样回放，不收费。"""
     if not key:
         return
     d = _open_read()
@@ -359,8 +464,10 @@ def _mark_delivered(key: str, f: dict | None = None) -> None:
     r["delivered"] = True
     r["delivered_ts"] = _dt.datetime.now(
         _dt.timezone(_dt.timedelta(hours=8))).isoformat(timespec="seconds")
+    if answer and r.get("payment_id"):
+        r["answer"] = answer
     _open_write(d)
-    print("[x402] payment delivered once key=%s" % key)
+    print("[x402] payment delivered once key=%s answer_saved=%s" % (key, bool(answer)))
 
 
 _LAST_OPEN_KEY = ""
@@ -498,8 +605,12 @@ class RetryFacilitator:
             if not _binding_matches(rec, f):
                 raise SettlementOutcomeOpen(
                     OPEN_MARK + ": payment binding mismatch; wait, do not pay again")
-            return SettleResponse(success=True, transaction=rec["resolved_tx"],
-                                  network=f["network"] or NETWORK, payer=f["payer"])
+            res = SettleResponse(success=True, transaction=rec["resolved_tx"],
+                                 network=f["network"] or NETWORK, payer=f["payer"])
+            # Note 2: 链上确认发生在买家「回来」的那次请求时，这里提前 return 之前
+            # 必须补写流水，否则数据交付了却漏记收入（按 tx 幂等，不会重复入账）。
+            _record_settlement(payload, requirements, res)
+            return res
 
         last = None
         reason = ""
@@ -632,15 +743,26 @@ def _is_delivered_outcome(result) -> bool:
         return False
 
 
-def _binding_mismatch_result() -> CallToolResult:
-    """绑定不符：拒绝这次重放，且不给新的支付 offer（payer+nonce 不是凭证）。"""
+def _binding_mismatch_result(rec: dict | None = None) -> CallToolResult:
+    """绑定不符：拒绝这次重放，且不给新的支付 offer（payer+nonce 不是凭证）。
+
+    Note 3: 旧格式记录没有可比对字段，真实买家可能已经付过钱，绝不能叫他
+    「start a fresh payment」——只让他等待并联系我们。
+    """
+    legacy = not rec or rec.get("signature") is None or rec.get("tool") is None
     body = {
         "error": "payment_binding_mismatch",
         "charged": False,
         "message": ("This payer/nonce has an earlier payment on record, but the signature, "
-                    "amount, address, network or tool does not match it. No content and no "
-                    "new payment offer is issued."),
-        "hint": "Re-send the ORIGINAL payment payload unchanged, or start a fresh payment.",
+                    "amount, address, network, tool or payment identifier does not match it. "
+                    "No content and no new payment offer is issued."),
+        "hint": (("Do not pay again. This record predates the current format, so your "
+                  "payment may already have settled. Wait and contact feegate@163.com "
+                  "with the payer, nonce and transaction hash; we will check the chain.")
+                 if legacy else
+                 ("Do not pay again. Re-send the ORIGINAL payment payload unchanged, "
+                  "including the same payment identifier. If you already paid, wait "
+                  "and contact feegate@163.com with the transaction hash.")),
     }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
@@ -649,7 +771,7 @@ def _binding_mismatch_result() -> CallToolResult:
 
 
 def _delivered_result(tx: str) -> CallToolResult:
-    """已交付过一次：拒绝重放，给出交易号，不发新的支付 offer，也不再给数据。"""
+    """无标识 / 标识不符的重放：拒绝、给出交易号、不发新的支付 offer。"""
     body = {
         "error": "payment_already_delivered",
         "status": "delivered",
@@ -657,12 +779,26 @@ def _delivered_result(tx: str) -> CallToolResult:
         "charged": False,
         "message": ("This payment was already delivered once. No data is sent again "
                     "and no new payment offer is issued."),
-        "hint": "Use the transaction above when disputing a charge.",
+        "hint": ("If your connection broke while the answer was on its way, re-send the "
+                 "SAME payment with the same payment identifier to receive the saved "
+                 "answer. Use the transaction above when disputing a charge."),
     }
     return CallToolResult(
         content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
         isError=True,
     )
+
+
+def _replay_or_refuse(rec: dict, f: dict) -> CallToolResult:
+    """已交付的支付回来：同一标识原样回放答案（不收费），否则拒绝并给出交易号。"""
+    want = str(rec.get("payment_id") or "")
+    got = str((f or {}).get("payment_id") or "")
+    if want and want == got and rec.get("answer"):
+        replayed = _restore_answer(rec["answer"])
+        if replayed is not None:
+            print("[x402] saved answer replayed, no charge key=%s" % str(rec.get("ts", "")))
+            return replayed
+    return _delivered_result(rec.get("resolved_tx") or "")
 
 
 def paid(tool_name: str):
@@ -680,10 +816,14 @@ def paid(tool_name: str):
             tok = _CURRENT_TOOL.set(tool_name)
             _CURRENT_KEY.set("")
             _CURRENT_BINDING.set(None)
+            _CURRENT_PAYMENT_ID.set("")
             try:
                 # 前置拦截：x402 会把 facilitator 抛出的异常吞成「带 accepts 的新 402」，
                 # 所以已交付/绑定不符的支付必须在进入 wrapper 之前就挡掉。
-                p = _payload_from_call(args, kwargs)
+                p, pid = _payload_from_call(args, kwargs)
+                # 从原始 dict 读出标识并存入上下文：x402 会把 payment 转成 pydantic
+                # 模型，顶层自定义字段会被丢掉，facilitator 侧必须能读到同一个值。
+                _CURRENT_PAYMENT_ID.set(_payment_identifier(p, pid) if p is not None else pid)
                 if p is not None:
                     key = _payment_key(p)
                     _CURRENT_KEY.set(key)
@@ -691,18 +831,19 @@ def paid(tool_name: str):
                     _CURRENT_BINDING.set(f)
                     rec = _open_record(key)
                     if rec and rec.get("delivered"):
-                        return _delivered_result(rec.get("resolved_tx") or "")
+                        return _replay_or_refuse(rec, f)
                     if rec and not _binding_matches(rec, f):
-                        return _binding_mismatch_result()
+                        return _binding_mismatch_result(rec)
                 r = await wrapped(*args, **kwargs)
                 if _is_delivered_outcome(r):
                     rec = _open_record(_CURRENT_KEY.get()) or {}
-                    return _delivered_result(rec.get("resolved_tx") or "")
+                    return _replay_or_refuse(rec, _CURRENT_BINDING.get() or {})
                 if _is_open_outcome(r):
                     return _wait_result()
-                # 结果不是 error 说明数据已交付：标记一次性，之后重放一律拒绝。
+                # 结果不是 error 说明数据已交付：保存答案与标识，供断线买家原样回放。
                 if not getattr(r, "isError", False):
-                    _mark_delivered(_CURRENT_KEY.get(), _CURRENT_BINDING.get())
+                    _mark_delivered(_CURRENT_KEY.get(), _CURRENT_BINDING.get(),
+                                    _serialize_answer(r))
                 return r
             finally:
                 _CURRENT_TOOL.reset(tok)
