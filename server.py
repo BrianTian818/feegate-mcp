@@ -7,6 +7,9 @@ Feegate 自己的 x402 接入（2026-10-28）：平台既是协议的运营方�
 - 交付失败不收费：查不到数据时返回 CallToolResult(isError=True)，x402 wrapper 不会结算。
 - 结算结果不确定不重收：/settle 的应答丢失时按链上事实判定（chain_recheck.py），
   未定期间只让买家等待并重发同一笔支付，绝不给新的支付 offer。
+- 链上确认过的支付绑定首次请求的签名/金额/地址/网络/工具（以及可选的
+  不上链 payment_id），且只交付一次；之后重发一律拒绝并给出交易号，不给新 offer。
+  payer 与 nonce 在链上公开，单凭它们不能作为领取付费内容的凭证。
 
 链：Base 主网（eip155:8453），USDC（Circle 官方 0x8335…2913），exact scheme，x402 v2。
 facilitator：PayAI。收款地址与 rentgpu 同一平台收款地址。
@@ -15,6 +18,7 @@ facilitator：PayAI。收款地址与 rentgpu 同一平台收款地址。
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import os
@@ -30,6 +34,7 @@ from x402 import x402ResourceServer
 from x402.http import FacilitatorConfig, HTTPFacilitatorClient
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 from x402.mcp import create_payment_wrapper
+from x402.mcp.constants import MCP_PAYMENT_META_KEY
 from x402.schemas.config import ResourceConfig
 from x402.schemas.responses import SettleResponse, VerifyResponse
 
@@ -107,6 +112,46 @@ class SettlementOutcomeOpen(Exception):
     """结算应答丢失、链上也还不能判定：不给新 offer，让买家等待并重发同一笔支付。"""
 
 
+DELIVERED_MARK = "payment_already_delivered"
+
+
+class PaymentAlreadyDelivered(Exception):
+    """这笔支付已经交付过一次：拒绝重放，给出交易号，不发新的支付 offer。"""
+
+    def __init__(self, tx: str = ""):
+        super().__init__(DELIVERED_MARK + ": this payment was delivered once; no new offer")
+        self.tx = tx
+
+
+def _payload_from_call(args, kwargs):
+    """从付费工具的调用参数里取出 x402 支付头（Context 可能是位置参数或 ctx 关键字）。"""
+    ctx = kwargs.get("ctx")
+    if ctx is None:
+        for a in args:
+            if hasattr(a, "request_context"):
+                ctx = a
+                break
+    if ctx is None:
+        return None
+    meta = getattr(getattr(ctx, "request_context", None), "meta", None)
+    if isinstance(meta, dict):
+        return meta.get(MCP_PAYMENT_META_KEY)
+    extra = getattr(meta, "model_extra", None)
+    return extra.get(MCP_PAYMENT_META_KEY) if isinstance(extra, dict) else None
+
+
+# 当前调用上下文：工具名 / 支付标识 / 台账 key（asyncio task 级隔离）
+_CURRENT_TOOL = contextvars.ContextVar("feegate_current_tool", default="")
+_CURRENT_PAYMENT_ID = contextvars.ContextVar("feegate_current_payment_id", default="")
+_CURRENT_KEY = contextvars.ContextVar("feegate_current_payment_key", default="")
+_CURRENT_BINDING = contextvars.ContextVar("feegate_current_binding", default=None)
+
+# 记录与当前请求必须逐项一致的绑定字段。payer / nonce 只是索引，不是凭证。
+BINDING_KEYS = ("signature", "auth_value", "min_amount", "pay_to", "network",
+                "tool", "payment_id")
+CHAIN_KEYS = ("payer", "nonce", "pay_to", "min_amount", "valid_before", "network")
+
+
 def _dig(obj, *keys):
     cur = obj
     for k in keys:
@@ -150,6 +195,11 @@ def _payment_fields(payload) -> dict:
         vb = int(vb)
     except Exception:  # noqa: BLE001
         vb = 0
+    signature = (_dig(payload, "payload", "signature") or _dig(payload, "signature") or "")
+    auth_value = auth.get("value") or auth.get("value_") or ""
+    payment_id = (_dig(payload, "payment_id") or _dig(payload, "paymentId")
+                  or _dig(payload, "payload", "payment_id")
+                  or _CURRENT_PAYMENT_ID.get() or "")
     return {
         "payer": str(payer).lower(),
         "nonce": nonce,
@@ -157,6 +207,10 @@ def _payment_fields(payload) -> dict:
         "min_amount": amount,
         "valid_before": vb,
         "network": _dig(accepted, "network") or NETWORK,
+        "signature": str(signature).lower(),
+        "auth_value": str(auth_value).lower(),
+        "tool": _CURRENT_TOOL.get() or "",
+        "payment_id": str(payment_id),
     }
 
 
@@ -165,13 +219,52 @@ def _payment_key(payload) -> str:
     return "%s|%s" % (f["payer"], chain_recheck._pad_bytes32(f["nonce"]))
 
 
+def _binding_matches(rec: dict, f: dict) -> bool:
+    """记录必须与当前请求逐项一致，才允许用链上事实放行。
+
+    老格式记录缺少绑定字段时一律不放行（fail closed）：payer+nonce 是公开的，
+    不能凭它们领取内容。payment_id 只在首次请求提供并保存后才强制比对。
+    """
+    for k in BINDING_KEYS:
+        want, got = rec.get(k), f.get(k)
+        if k == "payment_id":
+            if want and str(want) != str(got):
+                return False
+            continue
+        if want is None or got is None:
+            return False
+        if str(want).lower() != str(got).lower():
+            return False
+    return True
+
+
+_KEY_MIGRATED = False
+
+
 def _open_read() -> dict:
+    global _KEY_MIGRATED
     try:
         with open(OPEN_PAYMENTS_PATH, encoding="utf-8") as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        d = d if isinstance(d, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
+    # _pad_bytes32 曾截掉 nonce 尾部的 0，旧 key 与新算法不一致。按记录里保存的
+    # 原始 nonce 重算一次，避免已有 open/resolved 记录变成孤儿。
+    if not _KEY_MIGRATED:
+        _KEY_MIGRATED = True
+        fixed, changed = {}, False
+        for k, r in d.items():
+            want = ("%s|%s" % (str((r or {}).get("payer", "")).lower(),
+                               chain_recheck._pad_bytes32((r or {}).get("nonce")))
+                    if isinstance(r, dict) else k)
+            if want != k:
+                changed = True
+            fixed[want] = r
+        if changed:
+            _open_write(fixed)
+            d = fixed
+    return d
 
 
 def _open_write(d: dict) -> None:
@@ -191,18 +284,28 @@ def _open_record(key: str) -> dict | None:
     return r if isinstance(r, dict) else None
 
 
+def _record_fields(f: dict, state: str, tx: str = "") -> dict:
+    """台账记录的统一形状：链查字段 + 首次请求的绑定字段 + 交付状态。"""
+    row = {
+        "ts": _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).isoformat(timespec="seconds"),
+        "state": state,
+        "payer": f["payer"], "nonce": str(f["nonce"]), "pay_to": f["pay_to"],
+        "min_amount": f["min_amount"], "valid_before": f["valid_before"],
+        "network": f["network"],
+    }
+    for k in BINDING_KEYS:
+        row[k] = f.get(k)
+    if tx:
+        row["resolved_tx"] = tx
+    return row
+
+
 def _mark_open(key: str, f: dict) -> None:
     global _LAST_OPEN_KEY
     _LAST_OPEN_KEY = key
     d = _open_read()
     if key not in d:
-        d[key] = {
-            "ts": _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).isoformat(timespec="seconds"),
-            "state": "open",
-            "payer": f["payer"], "nonce": str(f["nonce"]), "pay_to": f["pay_to"],
-            "min_amount": f["min_amount"], "valid_before": f["valid_before"],
-            "network": f["network"],
-        }
+        d[key] = _record_fields(f, "open")
         _open_write(d)
         print("[x402] open payment recorded key=%s" % key)
 
@@ -220,17 +323,44 @@ def _close_open(key: str, resolved_tx: str = "") -> None:
 
 
 def _mark_resolved(key: str, f: dict, tx: str) -> None:
-    """链上确认后落一条已判定记录：同一笔支付重发时直接交付，不再查链、不再收费。"""
+    """链上确认后落一条已判定记录：同一笔支付重发时直接交付，不再查链、不再收费。
+
+    绑定字段来自首次请求，不能被后来重发的请求覆盖，否则等于没有绑定。
+    """
     d = _open_read()
-    d[key] = {
-        "ts": _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).isoformat(timespec="seconds"),
-        "state": "resolved", "resolved_tx": tx,
-        "payer": f["payer"], "nonce": str(f["nonce"]), "pay_to": f["pay_to"],
-        "min_amount": f["min_amount"], "valid_before": f["valid_before"],
-        "network": f["network"],
-    }
+    old = d.get(key) if isinstance(d.get(key), dict) else {}
+    row = _record_fields(f, "resolved", tx)
+    for k in BINDING_KEYS:
+        if old.get(k) is not None:
+            row[k] = old[k]
+    if old.get("delivered"):
+        row["state"] = "delivered"
+        row["delivered"] = True
+    d[key] = row
     _open_write(d)
     print("[x402] payment resolved on chain key=%s tx=%s" % (key, tx))
+
+
+def _mark_delivered(key: str, f: dict | None = None) -> None:
+    """数据已交付：把该支付标成 delivered，之后任何重放都拒绝、不给新 offer。"""
+    if not key:
+        return
+    d = _open_read()
+    r = d.get(key)
+    if not isinstance(r, dict):
+        # 普通（非丢应答）支付没有 open 记录，也要留下一次性交付的凭证。
+        if not f:
+            return
+        r = _record_fields(f, "delivered")
+        d[key] = r
+    if r.get("delivered"):
+        return
+    r["state"] = "delivered"
+    r["delivered"] = True
+    r["delivered_ts"] = _dt.datetime.now(
+        _dt.timezone(_dt.timedelta(hours=8))).isoformat(timespec="seconds")
+    _open_write(d)
+    print("[x402] payment delivered once key=%s" % key)
 
 
 _LAST_OPEN_KEY = ""
@@ -273,8 +403,10 @@ def _record_settlement(payload, requirements, res):
         tx = _dig(res, "transaction") or _dig(res, "tx_hash") or _dig(res, "txHash")
         network = _dig(req, "network") or NETWORK
         if not tx:
+            # 告警即可，绝不能再落一行 tx=null 的流水（Note 1）。
             _alarm("settlement_success_without_transaction",
                    {"payer": payer, "amount_usdc": amount, "network": network})
+            return
         else:
             # 幂等：同一笔链上交易只记一次流水，重试/重发不能重复入账。
             try:
@@ -326,18 +458,28 @@ class RetryFacilitator:
     async def verify(self, payload, requirements):
         r = await self._inner.verify(payload, requirements)
         key = _payment_key(payload)
+        _CURRENT_KEY.set(key)
+        _CURRENT_BINDING.set(_payment_fields(payload))
         rec = _open_record(key)
         if r.is_valid or not rec:
+            return r
+        # deliver once：这笔支付已经交付过，拒绝重放并给出交易号，不给新 offer。
+        if rec.get("delivered"):
+            raise PaymentAlreadyDelivered(rec.get("resolved_tx") or "")
+        # payer 与 nonce 在 AuthorizationUsed 事件里公开；放行前必须把当前请求的
+        # 签名/金额/地址/网络/工具（及可选 payment_id）与首次请求保存的绑定逐项核对。
+        cur = _payment_fields(payload)
+        if not _binding_matches(rec, cur):
+            print("[x402] binding mismatch, replay refused key=%s" % key)
             return r
         # open payment：/verify 的 "nonce already used" 不能单独作证，
         # 取消授权也会给同样答案。链上 transfer 才是凭证。
         if rec.get("resolved_tx"):
             return VerifyResponse(is_valid=True, payer=rec.get("payer"))
-        f = {k: rec.get(k) for k in
-             ("payer", "nonce", "pay_to", "min_amount", "valid_before", "network")}
+        f = {k: rec.get(k) for k in CHAIN_KEYS}
         found = await asyncio.to_thread(_chain_lookup, f)
         if found.get("ok"):
-            _mark_resolved(key, f, found["tx"])
+            _mark_resolved(key, cur, found["tx"])
             return VerifyResponse(is_valid=True, payer=f["payer"])
         if found.get("expired"):
             _close_open(key)
@@ -346,9 +488,16 @@ class RetryFacilitator:
 
     async def settle(self, payload, requirements):
         key = _payment_key(payload)
+        _CURRENT_KEY.set(key)
         f = _payment_fields(payload)
+        _CURRENT_BINDING.set(f)
         rec = _open_record(key)
+        if rec and rec.get("delivered"):
+            raise PaymentAlreadyDelivered(rec.get("resolved_tx") or "")
         if rec and rec.get("resolved_tx"):
+            if not _binding_matches(rec, f):
+                raise SettlementOutcomeOpen(
+                    OPEN_MARK + ": payment binding mismatch; wait, do not pay again")
             return SettleResponse(success=True, transaction=rec["resolved_tx"],
                                   network=f["network"] or NETWORK, payer=f["payer"])
 
@@ -362,7 +511,12 @@ class RetryFacilitator:
                     if attempt > 1:
                         print(f"[x402] settle succeeded on retry #{attempt}")
                     _record_settlement(payload, requirements, last)
-                    _close_open(key)
+                    _tx = (_dig(last, "transaction") or _dig(last, "tx_hash")
+                           or _dig(last, "txHash") or "")
+                    if _tx:
+                        _mark_resolved(key, f, _tx)
+                    else:
+                        _close_open(key)
                     return last
             except Exception as e:  # noqa: BLE001
                 last = None
@@ -467,6 +621,50 @@ def _wait_result() -> CallToolResult:
     )
 
 
+def _is_delivered_outcome(result) -> bool:
+    try:
+        sc = getattr(result, "structuredContent", None)
+        txt = json.dumps(sc, ensure_ascii=False) if isinstance(sc, dict) else ""
+        if not txt and getattr(result, "content", None):
+            txt = getattr(result.content[0], "text", "") or ""
+        return DELIVERED_MARK in txt
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _binding_mismatch_result() -> CallToolResult:
+    """绑定不符：拒绝这次重放，且不给新的支付 offer（payer+nonce 不是凭证）。"""
+    body = {
+        "error": "payment_binding_mismatch",
+        "charged": False,
+        "message": ("This payer/nonce has an earlier payment on record, but the signature, "
+                    "amount, address, network or tool does not match it. No content and no "
+                    "new payment offer is issued."),
+        "hint": "Re-send the ORIGINAL payment payload unchanged, or start a fresh payment.",
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
+        isError=True,
+    )
+
+
+def _delivered_result(tx: str) -> CallToolResult:
+    """已交付过一次：拒绝重放，给出交易号，不发新的支付 offer，也不再给数据。"""
+    body = {
+        "error": "payment_already_delivered",
+        "status": "delivered",
+        "tx": tx,
+        "charged": False,
+        "message": ("This payment was already delivered once. No data is sent again "
+                    "and no new payment offer is issued."),
+        "hint": "Use the transaction above when disputing a charge.",
+    }
+    return CallToolResult(
+        content=[TextContent(type="text", text=json.dumps(body, ensure_ascii=False))],
+        isError=True,
+    )
+
+
 def paid(tool_name: str):
     inner = create_payment_wrapper(
         resource_server,
@@ -479,10 +677,35 @@ def paid(tool_name: str):
 
         @functools.wraps(fn)
         async def guard(*args, **kwargs):
-            r = await wrapped(*args, **kwargs)
-            if _is_open_outcome(r):
-                return _wait_result()
-            return r
+            tok = _CURRENT_TOOL.set(tool_name)
+            _CURRENT_KEY.set("")
+            _CURRENT_BINDING.set(None)
+            try:
+                # 前置拦截：x402 会把 facilitator 抛出的异常吞成「带 accepts 的新 402」，
+                # 所以已交付/绑定不符的支付必须在进入 wrapper 之前就挡掉。
+                p = _payload_from_call(args, kwargs)
+                if p is not None:
+                    key = _payment_key(p)
+                    _CURRENT_KEY.set(key)
+                    f = _payment_fields(p)
+                    _CURRENT_BINDING.set(f)
+                    rec = _open_record(key)
+                    if rec and rec.get("delivered"):
+                        return _delivered_result(rec.get("resolved_tx") or "")
+                    if rec and not _binding_matches(rec, f):
+                        return _binding_mismatch_result()
+                r = await wrapped(*args, **kwargs)
+                if _is_delivered_outcome(r):
+                    rec = _open_record(_CURRENT_KEY.get()) or {}
+                    return _delivered_result(rec.get("resolved_tx") or "")
+                if _is_open_outcome(r):
+                    return _wait_result()
+                # 结果不是 error 说明数据已交付：标记一次性，之后重放一律拒绝。
+                if not getattr(r, "isError", False):
+                    _mark_delivered(_CURRENT_KEY.get(), _CURRENT_BINDING.get())
+                return r
+            finally:
+                _CURRENT_TOOL.reset(tok)
 
         # create_payment_wrapper 改过签名（多了 ctx 参数），必须原样搬过来，
         # 否则 FastMCP 不会再注入 Context，付费链路会静默失效。

@@ -65,14 +65,19 @@ def _pad_addr(a: str) -> str:
 
 
 def _pad_bytes32(v) -> str:
-    """EIP-3009 nonce is bytes32; accept '0x…', plain hex, or an int."""
+    """EIP-3009 nonce is bytes32; accept '0x…', plain hex, or an int.
+
+    Never strip trailing characters: a nonce ending in 0 (1 in 16) would be
+    looked up under a different topic and the paid buyer would be left waiting.
+    The "0x" prefix is already removed above; only left-pad to 32 bytes.
+    """
     if isinstance(v, int):
         return "0x" + format(v, "064x")
     s = str(v or "")
     if s.startswith("0x"):
         s = s[2:]
-    s = s.lower().rstrip("0x")
-    if not all(c in "0123456789abcdef" for c in s):
+    s = s.lower()
+    if not all(c in "0123456789abcdef" for c in s) or not s:
         # Non-hex nonce: hash it so the topic is still a deterministic bytes32.
         import hashlib
         s = hashlib.sha256(str(v).encode()).hexdigest()
@@ -115,10 +120,14 @@ def find_settled_transfer(payer: str, nonce, pay_to: str, min_amount: int,
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "expired": False, "reason": "rpc_unavailable:%s" % str(e)[:100]}
 
+    want_payer_topic = _pad_addr(payer_l)
+    want_nonce_topic = _pad_bytes32(nonce)
+    seen = set()
     for lg in logs:
         tx = lg.get("transactionHash")
-        if not tx:
+        if not tx or tx in seen:
             continue
+        seen.add(tx)
         try:
             rc = _rpc("eth_getTransactionReceipt", [tx])
         except Exception:  # noqa: BLE001
@@ -126,32 +135,41 @@ def find_settled_transfer(payer: str, nonce, pay_to: str, min_amount: int,
         if not rc or str(rc.get("status")) not in ("0x1", "1"):
             continue
         rlogs = rc.get("logs") or []
-        idx = None
-        for i, x in enumerate(rlogs):
-            tp = x.get("topics") or []
-            if ((x.get("address") or "").lower() == usdc and tp
-                    and str(tp[0]).lower() == AUTHORIZATION_USED.lower()):
-                idx = i
-                break
-        if idx is None:
+        # A receipt can hold several payments. Only AuthorizationUsed events
+        # whose payer AND nonce are ours may start our search; taking the first
+        # one in the receipt would let somebody else's payment hide ours.
+        matches = [
+            i for i, x in enumerate(rlogs)
+            if ((x.get("address") or "").lower() == usdc
+                and len(x.get("topics") or []) >= 3
+                and str(x["topics"][0]).lower() == AUTHORIZATION_USED.lower()
+                and str(x["topics"][1]).lower() == want_payer_topic
+                and str(x["topics"][2]).lower() == want_nonce_topic)
+        ]
+        if not matches:
             continue
-        # Only the first USDC Transfer after AuthorizationUsed can belong to
-        # this payment. A mismatch ends the search for this transaction.
-        for x in rlogs[idx + 1:]:
-            tp = x.get("topics") or []
-            if (x.get("address") or "").lower() != usdc or not tp:
-                continue
-            if str(tp[0]).lower() != TRANSFER.lower() or len(tp) < 3:
-                continue
-            try:
-                val = int(x.get("data") or "0x0", 16)
-            except Exception:  # noqa: BLE001
-                val = 0
-            if (_addr_from_topic(tp[1]) == payer_l
-                    and _addr_from_topic(tp[2]) == payto_l
-                    and val >= int(min_amount)):
-                return {"ok": True, "tx": tx, "amount": val, "network": network}
-            break
+        for idx in matches:
+            # The token's next Transfer after that event belongs to this payment.
+            # Stop at the next AuthorizationUsed: beyond it a Transfer belongs to
+            # a different payment in the same transaction.
+            for x in rlogs[idx + 1:]:
+                tp = x.get("topics") or []
+                if (x.get("address") or "").lower() != usdc or not tp:
+                    continue
+                first = str(tp[0]).lower()
+                if first == AUTHORIZATION_USED.lower():
+                    break
+                if first != TRANSFER.lower() or len(tp) < 3:
+                    continue
+                try:
+                    val = int(x.get("data") or "0x0", 16)
+                except Exception:  # noqa: BLE001
+                    val = 0
+                if (_addr_from_topic(tp[1]) == payer_l
+                        and _addr_from_topic(tp[2]) == payto_l
+                        and val >= int(min_amount)):
+                    return {"ok": True, "tx": tx, "amount": val, "network": network}
+                break
 
     expired = False
     if valid_before:

@@ -54,8 +54,9 @@ No account, no API key, no minimum — one HTTP round trip, one micropayment.
 
 ## Failure, settlement and reproducibility
 
-These rules are enforced in `server.py` and covered by `tests/test_payment_outcomes.py`
-and `tests/replay_cases.py` (stand-in facilitator, no network, no funds):
+These rules are enforced in `server.py` / `chain_recheck.py` and covered by
+`tests/test_payment_outcomes.py`, `tests/test_chain_recheck.py` and
+`tests/replay_cases.py` (stand-in facilitator and stand-in RPC, no network, no funds):
 
 - **An empty answer is never charged.** `product_detail` for an unknown product and
   `platform_stats` without its data file return `CallToolResult(isError=True)`. The
@@ -70,16 +71,31 @@ and `tests/replay_cases.py` (stand-in facilitator, no network, no funds):
   block past the authorization's expiry; the buyer is told to wait and re-send the
   **same** payment, and no new offer is issued. Open payments are recorded by
   payer + nonce, so a repeat that `/verify` refuses is also checked against the chain.
-- **A settlement success with no transaction raises an alarm** instead of quietly
-  writing a `payments.jsonl` row with `tx: null`, and the ledger is idempotent by tx.
+- **A chain-confirmed payment is bound to its first request, and delivered once.**
+  `payer` and `nonce` are public in the `AuthorizationUsed` event, so they are only
+  an index, never a credential. The record stores the signature, authorization
+  value, amount, `payTo`, network and tool of the first request; a replay is
+  accepted only if all of them match. After the data has been delivered the record
+  is marked `delivered`: further replays are refused, name the transaction, and get
+  **no new payment offer**. `X-Payment-Id` (or `payment_id` in the payload) is an
+  optional buyer-chosen identifier that never goes on-chain; when supplied with the
+  first request it becomes part of the binding and closes the remaining window in
+  which a stranger could rebuild the payment from the now-public signature.
+- **Nonce handling and multi-payment receipts.** `_pad_bytes32` left-pads the
+  bytes32 nonce without stripping trailing zeros (one nonce in sixteen ends in 0).
+  A receipt may hold several payments: only the `AuthorizationUsed` whose payer
+  **and** nonce match the lookup starts the search, and only that token's next
+  `Transfer` after it belongs to this payment.
+- **A settlement success with no transaction raises an alarm** and is **not**
+  written to `payments.jsonl` as a `tx: null` row; the ledger is idempotent by tx.
 - `requirements.txt` pins `x402`, `mcp` and `uvicorn` to what the live service runs,
   so a conformance result can be reproduced against the same versions.
 
-Replay the addendum's cases:
+Replay the 19 conformance cases and run the unit tests:
 
 ```bash
 pip install -r requirements.txt
-python -m unittest tests.test_payment_outcomes -v
+python -m unittest tests.test_payment_outcomes tests.test_chain_recheck -v
 python tests/replay_cases.py
 ```
 
